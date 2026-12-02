@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gravity Tether: Orbital Rescue</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #060814;
+      font-family: 'JetBrains Mono', 'Inter', system-ui, -apple-system, sans-serif;
+      color: #f4f7ff;
+      user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="arena"></canvas>
+  <script>
+    (() => {
+      const canvas = document.getElementById('arena');
+      const ctx = canvas.getContext('2d');
+
+      let W = 1920;
+      let H = 1080;
+      function resize() {
+        const dpr = window.devicePixelRatio || 1;
+        W = window.innerWidth || 1920;
+        H = window.innerHeight || 1080;
+        canvas.width = Math.round(W * dpr);
+        canvas.height = Math.round(H * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      window.addEventListener('resize', resize);
+      resize();
+
+      // Deterministic PRNG so showcase capture & replays are silky and repeatable
+      let seed = 20261202;
+      function rand() {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 4294967296;
+      }
+
+      const keys = new Set();
+      let autoPilot = true;
+      window.addEventListener('keydown', (e) => {
+        if (e.code === 'KeyP') {
+          autoPilot = !autoPilot;
+          return;
+        }
+        if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight'].includes(e.code)) {
+          autoPilot = false;
+          keys.add(e.code);
+        }
+      });
+      window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+      const stars = Array.from({ length: 170 }, () => ({
+        x: rand(),
+        y: rand(),
+        r: 0.6 + rand() * 1.9,
+        twinkle: rand() * Math.PI * 2,
+        hue: rand() > 0.5 ? '#9be8ff' : '#ffd1f7'
+      }));
+
+      const wells = [
+        { name: 'SOLARIS-A', rx: 0.36, ry: 0.53, mass: 118000, coreR: 34, color: '#ff3b9a', halo: '#ff944d', phase: 0 },
+        { name: 'CYGNUS-B', rx: 0.66, ry: 0.49, mass: 108000, coreR: 31, color: '#24e5ff', halo: '#7c5cff', phase: 2.1 }
+      ];
+
+      const ship = {
+        x: W * 0.22,
+        y: H * 0.68,
+        vx: 145,
+        vy: -165,
+        angle: -0.7,
+        shield: 100,
+        boostCooldown: 0,
+        trail: []
+      };
+
+      const gate = {
+        orbitAngle: 0.35,
+        radiusX: 0.40,
+        radiusY: 0.36,
+        x: 0,
+        y: 0,
+        r: 56,
+        pulse: 0
+      };
+
+      const astronauts = [];
+      const asteroids = [];
+      const particles = [];
+      const shockwaves = [];
+      const popups = [];
+
+      let score = 0;
+      let rescued = 0;
+      let combo = 1;
+      let comboTimer = 0;
+      let simTime = 0;
+
+      function spawnAstronaut() {
+        const idx = rescued + astronauts.length;
+        const angle = idx * 1.18 + rand() * 0.55;
+        const band = 0.19 + (idx % 3) * 0.065 + rand() * 0.04;
+        const ax = W * (0.5 + Math.cos(angle) * band);
+        const ay = H * (0.54 + Math.sin(angle) * (band * 0.80));
+        astronauts.push({
+          x: Math.max(150, Math.min(W - 150, ax)),
+          y: Math.max(210, Math.min(H - 130, ay)),
+          vx: -Math.sin(angle) * (48 + rand() * 32),
+          vy: Math.cos(angle) * (48 + rand() * 32),
+          tethered: false,
+          beacon: rand() * Math.PI * 2,
+          trail: []
+        });
+      }
+
+      for (let i = 0; i < 7; i++) spawnAstronaut();
+
+      for (let i = 0; i < 9; i++) {
+        const wellIdx = i % 2;
+        asteroids.push({
+          wellIdx,
+          orbitR: 92 + (i % 3) * 38 + rand() * 14,
+          angle: (i / 9) * Math.PI * 2,
+          speed: (i % 2 === 0 ? 1 : -1) * (0.68 + rand() * 0.45),
+          size: 11 + rand() * 7
+        });
+      }
+
+      function emitBurst(x, y, color, count, speedMax) {
+        for (let i = 0; i < count; i++) {
+          const a = rand() * Math.PI * 2;
+          const sp = 35 + rand() * speedMax;
+          particles.push({
+            x,
+            y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp,
+            life: 0.55 + rand() * 0.55,
+            maxLife: 1.1,
+            color,
+            size: 2 + rand() * 3.5
+          });
+        }
+      }
+
+      function computeGravity(px, py) {
+        let ax = 0;
+        let ay = 0;
+        for (const w of wells) {
+          const wx = W * w.rx;
+          const wy = H * w.ry;
+          const dx = wx - px;
+          const dy = wy - py;
+          const d2 = Math.max(3400, dx * dx + dy * dy);
+          const d = Math.sqrt(d2);
+          const f = w.mass / d2;
+          ax += (dx / d) * f;
+          ay += (dy / d) * f;
+        }
+        return { ax, ay };
+      }
+
+      function stepSimulation(dt) {
+        simTime += dt;
+        if (comboTimer > 0) {
+          comboTimer = Math.max(0, comboTimer - dt);
+          if (comboTimer === 0) combo = 1;
+        }
+
+        gate.orbitAngle += dt * 0.34;
+        gate.pulse += dt * 4.2;
+        gate.x = W * 0.5 + Math.cos(gate.orbitAngle) * (W * gate.radiusX);
+        gate.y = H * 0.53 + Math.sin(gate.orbitAngle) * (H * gate.radiusY);
+
+        const tetheredList = astronauts.filter((a) => a.tethered);
+
+        // Autonomous pilot: gather up to 3-4 stranded crew, slingshot around gravity wells, deliver to Warp Gate
+        let thrustX = 0;
+        let thrustY = 0;
+        if (autoPilot) {
+          let targetX = gate.x;
+          let targetY = gate.y;
+          if (tetheredList.length < 3) {
+            let bestDist = Infinity;
+            for (const a of astronauts) {
+              if (a.tethered) continue;
+              const d = Math.hypot(a.x - ship.x, a.y - ship.y);
+              if (d < bestDist) {
+                bestDist = d;
+                targetX = a.x;
+                targetY = a.y;
+              }
+            }
+          }
+          // Tangential well avoidance so the ship executes sweeping orbital slingshots
+          let desireX = targetX - ship.x;
+          let desireY = targetY - ship.y;
+          const dLen = Math.hypot(desireX, desireY) || 1;
+          desireX = (desireX / dLen) * 340;
+          desireY = (desireY / dLen) * 340;
+
+          for (const w of wells) {
+            const wx = W * w.rx;
+            const wy = H * w.ry;
+            const dx = ship.x - wx;
+            const dy = ship.y - wy;
+            const dist = Math.hypot(dx, dy) || 1;
+            if (dist < 155) {
+              // Add strong radial + tangential slingshot kick
+              desireX += (dx / dist) * 360 - (dy / dist) * 220;
+              desireY += (dy / dist) * 360 + (dx / dist) * 220;
+            }
+          }
+
+          thrustX = (desireX - ship.vx) * 2.35;
+          thrustY = (desireY - ship.vy) * 2.35;
+          const tMag = Math.hypot(thrustX, thrustY);
+          if (tMag > 490) {
+            thrustX = (thrustX / tMag) * 490;
+            thrustY = (thrustY / tMag) * 490;
+          }
+        } else {
+          if (keys.has('ArrowLeft') || keys.has('KeyA')) ship.angle -= 3.8 * dt;
+          if (keys.has('ArrowRight') || keys.has('KeyD')) ship.angle += 3.8 * dt;
+          if (keys.has('ArrowUp') || keys.has('KeyW')) {
+            thrustX += Math.cos(ship.angle) * 430;
+            thrustY += Math.sin(ship.angle) * 430;
+          }
+          if (keys.has('ArrowDown') || keys.has('KeyS')) {
+            thrustX -= Math.cos(ship.angle) * 250;
+            thrustY -= Math.sin(ship.angle) * 250;
+          }
+        }
+
+        const gShip = computeGravity(ship.x, ship.y);
+        ship.vx = (ship.vx + (gShip.ax + thrustX) * dt) * 0.994;
+        ship.vy = (ship.vy + (gShip.ay + thrustY) * dt) * 0.994;
+        const speed = Math.hypot(ship.vx, ship.vy);
+        if (speed > 540) {
+          ship.vx = (ship.vx / speed) * 540;
+          ship.vy = (ship.vy / speed) * 540;
+        }
+        ship.x += ship.vx * dt;
+        ship.y += ship.vy * dt;
+        if (autoPilot && speed > 15) {
+          ship.angle = Math.atan2(ship.vy, ship.vx);
+        }
+
+        // Soft arena containment
+        const pad = 74;
+        if (ship.x < pad) { ship.x = pad; ship.vx = Math.abs(ship.vx) * 0.78; }
+        if (ship.x > W - pad) { ship.x = W - pad; ship.vx = -Math.abs(ship.vx) * 0.78; }
+        if (ship.y < 120) { ship.y = 120; ship.vy = Math.abs(ship.vy) * 0.78; }
+        if (ship.y > H - pad) { ship.y = H - pad; ship.vy = -Math.abs(ship.vy) * 0.78; }
+
+        ship.trail.push({ x: ship.x, y: ship.y });
+        if (ship.trail.length > 34) ship.trail.shift();
+
+        if (Math.hypot(thrustX, thrustY) > 90 && rand() < 0.85) {
+          particles.push({
+            x: ship.x - Math.cos(ship.angle) * 18,
+            y: ship.y - Math.sin(ship.angle) * 18,
+            vx: -Math.cos(ship.angle) * (90 + rand() * 110) + (rand() - 0.5) * 45,
+            vy: -Math.sin(ship.angle) * (90 + rand() * 110) + (rand() - 0.5) * 45,
+            life: 0.34,
+            maxLife: 0.34,
+            color: rand() > 0.45 ? '#2cf5ff' : '#ff4fd8',
+            size: 2.5 + rand() * 2.5
+          });
+        }
+
+        // Magnetic tether snap & chain spring physics
+        const wantTether = autoPilot || keys.has('Space');
+        let anchorX = ship.x;
+        let anchorY = ship.y;
+
+        for (let i = astronauts.length - 1; i >= 0; i--) {
+          const a = astronauts[i];
+          a.beacon += dt * 5;
+          if (!a.tethered && wantTether && astronauts.filter((x) => x.tethered).length < 4) {
+            const dShip = Math.hypot(a.x - ship.x, a.y - ship.y);
+            if (dShip < 145) {
+              a.tethered = true;
+              shockwaves.push({ x: a.x, y: a.y, r: 10, maxR: 72, color: '#39f3ff', alpha: 0.95 });
+              emitBurst(a.x, a.y, '#39f3ff', 14, 150);
+              popups.push({ x: a.x, y: a.y - 18, text: 'TETHER LOCKED', color: '#7ef9ff', life: 0.85 });
+            }
+          }
+
+          const gA = computeGravity(a.x, a.y);
+          a.vx += gA.ax * 0.42 * dt;
+          a.vy += gA.ay * 0.42 * dt;
+
+          if (a.tethered) {
+            const dx = anchorX - a.x;
+            const dy = anchorY - a.y;
+            const dist = Math.hypot(dx, dy) || 1;
+            const rest = 48;
+            const spring = (dist - rest) * 9.2;
+            a.vx = (a.vx + (dx / dist) * spring * dt) * 0.94;
+            a.vy = (a.vy + (dy / dist) * spring * dt) * 0.94;
+            anchorX = a.x;
+            anchorY = a.y;
+          } else {
+            a.vx *= 0.998;
+            a.vy *= 0.998;
+          }
+
+          a.x += a.vx * dt;
+          a.y += a.vy * dt;
+          if (a.x < 90 || a.x > W - 90) a.vx *= -0.85;
+          if (a.y < 140 || a.y > H - 90) a.vy *= -0.85;
+
+          a.trail.push({ x: a.x, y: a.y });
+          if (a.trail.length > 18) a.trail.shift();
+
+          // Warp Gate extraction check!
+          if (a.tethered && Math.hypot(a.x - gate.x, a.y - gate.y) < gate.r + 22) {
+            rescued += 1;
+            combo = Math.min(8, combo + 1);
+            comboTimer = 5.5;
+            const pts = 400 * combo;
+            score += pts;
+            shockwaves.push({ x: gate.x, y: gate.y, r: 18, maxR: 155, color: '#3dffb5', alpha: 1.0 });
+            emitBurst(gate.x, gate.y, '#3dffb5', 26, 260);
+            emitBurst(gate.x, gate.y, '#ff4fd8', 14, 210);
+            popups.push({
+              x: gate.x,
+              y: gate.y - 34,
+              text: combo >= 3 ? `x${combo} SLINGSHOT! +${pts}` : `CREW WARPED +${pts}`,
+              color: combo >= 3 ? '#ffe66d' : '#5bffbe',
+              life: 1.25
+            });
+            astronauts.splice(i, 1);
+            spawnAstronaut();
+          }
+        }
+
+        // Update asteroids
+        for (const ast of asteroids) {
+          ast.angle += ast.speed * dt;
+          const w = wells[ast.wellIdx];
+          ast.x = W * w.rx + Math.cos(ast.angle) * ast.orbitR;
+          ast.y = H * w.ry + Math.sin(ast.angle) * ast.orbitR;
+          if (Math.hypot(ast.x - ship.x, ast.y - ship.y) < ast.size + 16) {
+            ship.shield = Math.max(25, ship.shield - 18 * dt);
+            emitBurst(ship.x, ship.y, '#ff8b3d', 3, 120);
+          }
+        }
+
+        for (let i = particles.length - 1; i >= 0; i--) {
+          const p = particles[i];
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.life -= dt;
+          if (p.life <= 0) particles.splice(i, 1);
+        }
+
+        for (let i = shockwaves.length - 1; i >= 0; i--) {
+          const s = shockwaves[i];
+          s.r += (s.maxR - s.r) * 5.2 * dt;
+          s.alpha -= 1.35 * dt;
+          if (s.alpha <= 0) shockwaves.splice(i, 1);
+        }
+
+        for (let i = popups.length - 1; i >= 0; i--) {
+          const pop = popups[i];
+          pop.y -= 36 * dt;
+          pop.life -= dt;
+          if (pop.life <= 0) popups.splice(i, 1);
+        }
+      }
+
+      function render() {
+        // Deep cosmic gradient background
+        const bg = ctx.createRadialGradient(W * 0.5, H * 0.5, 60, W * 0.5, H * 0.5, W * 0.72);
+        bg.addColorStop(0, '#0d1330');
+        bg.addColorStop(0.55, '#070a1c');
+        bg.addColorStop(1, '#040610');
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, W, H);
+
+        // Gravitational curvature grid
+        ctx.strokeStyle = 'rgba(84, 126, 255, 0.11)';
+        ctx.lineWidth = 1;
+        const step = 64;
+        for (let gx = 0; gx <= W; gx += step) {
+          ctx.beginPath();
+          for (let gy = 0; gy <= H; gy += 32) {
+            let wx = gx;
+            let wy = gy;
+            for (const w of wells) {
+              const dx = W * w.rx - gx;
+              const dy = H * w.ry - gy;
+              const d = Math.sqrt(dx * dx + dy * dy + 2600);
+              const pull = Math.min(26, 2100 / d);
+              wx += (dx / d) * pull;
+              wy += (dy / d) * pull;
+            }
+            if (gy === 0) ctx.moveTo(wx, wy);
+            else ctx.lineTo(wx, wy);
+          }
+          ctx.stroke();
+        }
+        for (let gy = 0; gy <= H; gy += step) {
+          ctx.beginPath();
+          for (let gx = 0; gx <= W; gx += 32) {
+            let wx = gx;
+            let wy = gy;
+            for (const w of wells) {
+              const dx = W * w.rx - gx;
+              const dy = H * w.ry - gy;
+              const d = Math.sqrt(dx * dx + dy * dy + 2600);
+              const pull = Math.min(26, 2100 / d);
+              wx += (dx / d) * pull;
+              wy += (dy / d) * pull;
+            }
+            if (gx === 0) ctx.moveTo(wx, wy);
+            else ctx.lineTo(wx, wy);
+          }
+          ctx.stroke();
+        }
+
+        // Stars
+        for (const st of stars) {
+          const alpha = 0.35 + 0.55 * Math.abs(Math.sin(simTime * 1.8 + st.twinkle));
+          ctx.fillStyle = st.hue;
+          ctx.globalAlpha = alpha;
+          ctx.beginPath();
+          ctx.arc(st.x * W, st.y * H, st.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+
+        // Gravity wells & accretion disks
+        for (const w of wells) {
+          const wx = W * w.rx;
+          const wy = H * w.ry;
+          const glow = ctx.createRadialGradient(wx, wy, w.coreR * 0.3, wx, wy, w.coreR * 4.4);
+          glow.addColorStop(0, w.color);
+          glow.addColorStop(0.4, w.halo + '66');
+          glow.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = glow;
+          ctx.beginPath();
+          ctx.arc(wx, wy, w.coreR * 4.4, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.save();
+          ctx.translate(wx, wy);
+          ctx.rotate(simTime * 0.9 + w.phase);
+          ctx.strokeStyle = w.color;
+          ctx.lineWidth = 2.4;
+          ctx.setLineDash([18, 12]);
+          ctx.beginPath();
+          ctx.arc(0, 0, w.coreR * 1.9, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+
+          ctx.fillStyle = '#05060f';
+          ctx.beginPath();
+          ctx.arc(wx, wy, w.coreR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = w.color;
+          ctx.stroke();
+
+          ctx.fillStyle = 'rgba(235, 243, 255, 0.78)';
+          ctx.font = '700 13px JetBrains Mono, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(w.name, wx, wy + w.coreR + 24);
+        }
+
+        // Warp Extraction Gate
+        const gateGlow = ctx.createRadialGradient(gate.x, gate.y, 10, gate.x, gate.y, gate.r * 2.1);
+        gateGlow.addColorStop(0, 'rgba(61, 255, 181, 0.52)');
+        gateGlow.addColorStop(0.55, 'rgba(36, 229, 255, 0.22)');
+        gateGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = gateGlow;
+        ctx.beginPath();
+        ctx.arc(gate.x, gate.y, gate.r * 2.1, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.save();
+        ctx.translate(gate.x, gate.y);
+        ctx.rotate(-simTime * 1.6);
+        ctx.strokeStyle = '#3dffb5';
+        ctx.lineWidth = 4;
+        ctx.setLineDash([22, 10]);
+        ctx.beginPath();
+        ctx.arc(0, 0, gate.r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+
+        ctx.fillStyle = '#5bffbe';
+        ctx.font = '700 14px JetBrains Mono, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('WARP EXTRACTION GATE', gate.x, gate.y - gate.r - 14);
+
+        // Asteroids
+        for (const ast of asteroids) {
+          ctx.save();
+          ctx.translate(ast.x, ast.y);
+          ctx.rotate(ast.angle * 2.2);
+          ctx.fillStyle = '#2b3354';
+          ctx.strokeStyle = '#ff9a5a';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          for (let k = 0; k < 6; k++) {
+            const a = (k / 6) * Math.PI * 2;
+            const rr = ast.size * (k % 2 === 0 ? 1 : 0.76);
+            if (k === 0) ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
+            else ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+          }
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Elastic Magnetic Tether Chain
+        let prevX = ship.x;
+        let prevY = ship.y;
+        for (const a of astronauts) {
+          if (!a.tethered) continue;
+          const grad = ctx.createLinearGradient(prevX, prevY, a.x, a.y);
+          grad.addColorStop(0, '#2cf5ff');
+          grad.addColorStop(1, '#ff4fd8');
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = 3.5;
+          ctx.beginPath();
+          ctx.moveTo(prevX, prevY);
+          const midX = (prevX + a.x) * 0.5 + Math.sin(simTime * 14) * 5;
+          const midY = (prevY + a.y) * 0.5 + Math.cos(simTime * 14) * 5;
+          ctx.quadraticCurveTo(midX, midY, a.x, a.y);
+          ctx.stroke();
+          prevX = a.x;
+          prevY = a.y;
+        }
+
+        // Astronauts
+        for (const a of astronauts) {
+          for (let t = 1; t < a.trail.length; t++) {
+            ctx.strokeStyle = a.tethered ? 'rgba(255, 79, 216, 0.35)' : 'rgba(130, 220, 255, 0.18)';
+            ctx.lineWidth = (t / a.trail.length) * 3;
+            ctx.beginPath();
+            ctx.moveTo(a.trail[t - 1].x, a.trail[t - 1].y);
+            ctx.lineTo(a.trail[t].x, a.trail[t].y);
+            ctx.stroke();
+          }
+          if (!a.tethered) {
+            const ringR = 15 + Math.sin(a.beacon) * 5;
+            ctx.strokeStyle = 'rgba(84, 241, 255, 0.45)';
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.arc(a.x, a.y, ringR, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+          ctx.fillStyle = a.tethered ? '#ff6fe3' : '#e8f7ff';
+          ctx.beginPath();
+          ctx.arc(a.x, a.y, 9, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#122038';
+          ctx.beginPath();
+          ctx.arc(a.x + 2, a.y - 1, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Predictive ballistic orbital arc ahead of rescue ship
+        ctx.save();
+        ctx.strokeStyle = 'rgba(126, 249, 255, 0.34)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 8]);
+        ctx.beginPath();
+        let px = ship.x;
+        let py = ship.y;
+        let pvx = ship.vx;
+        let pvy = ship.vy;
+        ctx.moveTo(px, py);
+        for (let stepIdx = 0; stepIdx < 24; stepIdx++) {
+          const gPred = computeGravity(px, py);
+          pvx += gPred.ax * 0.035;
+          pvy += gPred.ay * 0.035;
+          px += pvx * 0.035;
+          py += pvy * 0.035;
+          ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+
+        // Ship ribbon trail
+        for (let i = 1; i < ship.trail.length; i++) {
+          const alpha = i / ship.trail.length;
+          ctx.strokeStyle = `rgba(44, 245, 255, ${alpha * 0.65})`;
+          ctx.lineWidth = alpha * 6;
+          ctx.beginPath();
+          ctx.moveTo(ship.trail[i - 1].x, ship.trail[i - 1].y);
+          ctx.lineTo(ship.trail[i].x, ship.trail[i].y);
+          ctx.stroke();
+        }
+
+        // Player Rescue Ship
+        ctx.save();
+        ctx.translate(ship.x, ship.y);
+        ctx.rotate(ship.angle);
+        ctx.fillStyle = '#0df2ff';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(22, 0);
+        ctx.lineTo(-15, -13);
+        ctx.lineTo(-9, 0);
+        ctx.lineTo(-15, 13);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+
+        // Particles & Shockwaves
+        for (const p of particles) {
+          ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+
+        for (const s of shockwaves) {
+          ctx.strokeStyle = s.color;
+          ctx.globalAlpha = Math.max(0, s.alpha);
+          ctx.lineWidth = 3.5;
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+
+        for (const pop of popups) {
+          ctx.globalAlpha = Math.min(1, pop.life);
+          ctx.fillStyle = pop.color;
+          ctx.font = '700 19px JetBrains Mono, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(pop.text, pop.x, pop.y);
+        }
+        ctx.globalAlpha = 1;
+
+        // Top-right & Top-center HUD (keeps top-left x:0..460, y:0..250 completely clear for brand badge)
+        ctx.fillStyle = 'rgba(10, 15, 36, 0.84)';
+        ctx.strokeStyle = 'rgba(64, 232, 255, 0.45)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(500, 34, W - 560, 74, 16);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#7ef9ff';
+        ctx.font = '700 22px JetBrains Mono, monospace';
+        ctx.fillText('GRAVITY TETHER: ORBITAL RESCUE', 528, 66);
+        ctx.fillStyle = 'rgba(216, 230, 255, 0.78)';
+        ctx.font = '600 14px JetBrains Mono, monospace';
+        ctx.fillText(autoPilot ? 'MODE: AI SLINGSHOT DEMO [PRESS ANY KEY TO PLAY]' : 'MODE: MANUAL FLIGHT [P: AUTO-PILOT]', 528, 92);
+
+        const speedKms = (Math.hypot(ship.vx, ship.vy) * 0.042).toFixed(1);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#ffe66d';
+        ctx.font = '700 26px JetBrains Mono, monospace';
+        ctx.fillText(`SCORE ${String(score).padStart(6, '0')}   x${combo} COMBO`, W - 88, 67);
+        ctx.fillStyle = '#5bffbe';
+        ctx.font = '700 15px JetBrains Mono, monospace';
+        ctx.fillText(`RESCUED: ${rescued}   TETHER: ${astronauts.filter((a) => a.tethered).length}/4   VEL: ${speedKms} km/s`, W - 88, 93);
+      }
+
+      // Expose deterministic frame stepping hook for headless video capture
+      window.__stepFrame = (dt = 1 / 60) => {
+        stepSimulation(dt);
+        render();
+        return { score, rescued, combo, tethered: astronauts.filter((a) => a.tethered).length };
+      };
+
+      let lastTs = performance.now();
+      function loop(now) {
+        if (!window.__manualCapture) {
+          const dt = Math.min(0.033, (now - lastTs) / 1000);
+          lastTs = now;
+          stepSimulation(dt);
+          render();
+        }
+        requestAnimationFrame(loop);
+      }
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>
